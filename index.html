@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>P2P Public Lobby Chat</title>
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/gun/gun.js"></script>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f0f2f5; display: flex; height: 100vh; margin: 0; }
+        #sidebar { width: 280px; background: #075e54; color: white; display: flex; flex-direction: column; border-right: 1px solid #ddd; }
+        #sidebar h3 { padding: 20px; margin: 0; background: #054d44; font-size: 18px; display: flex; justify-content: space-between; }
+        #user-list { flex: 1; overflow-y: auto; list-style: none; padding: 0; margin: 0; }
+        .user-item { padding: 15px; border-bottom: 1px solid #065049; cursor: pointer; transition: 0.2s; }
+        .user-item:hover { background: #128c7e; }
+        .user-item.active { background: #25d366; color: black; font-weight: bold; }
+        .status-tag { font-size: 10px; background: #25d366; color: white; padding: 2px 6px; border-radius: 10px; margin-left: 5px; }
+        #main-chat { flex: 1; display: flex; flex-direction: column; background: #e5ddd5; }
+        #chat-header { padding: 15px; background: #ededed; font-weight: bold; border-bottom: 1px solid #ccc; height: 50px; display: flex; align-items: center; }
+        #messages { flex: 1; padding: 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+        .msg { padding: 10px 15px; border-radius: 10px; max-width: 60%; font-size: 14px; box-shadow: 0 1px 1px rgba(0,0,0,0.1); word-wrap: break-word; }
+        .received { background: white; align-self: flex-start; border-bottom-left-radius: 0; }
+        .sent { background: #dcf8c6; align-self: flex-end; border-bottom-right-radius: 0; }
+        .system { background: #fff3cd; align-self: center; font-size: 12px; color: #856404; border-radius: 5px; }
+        .input-area { padding: 15px; background: #f0f0f0; display: flex; gap: 10px; }
+        input { flex: 1; padding: 12px; border: 1px solid #ddd; border-radius: 25px; outline: none; }
+        button { background: #075e54; color: white; border: none; padding: 10px 20px; border-radius: 25px; cursor: pointer; font-weight: bold; }
+        button:disabled { background: #ccc; cursor: not-allowed; }
+        #login-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.9); display: flex; align-items: center; justify-content: center; z-index: 100; }
+        .login-box { background: white; padding: 40px; border-radius: 15px; text-align: center; width: 300px; }
+    </style>
+</head>
+<body>
+
+    <div id="login-overlay">
+        <div class="login-box">
+            <h2>P2P Chat</h2>
+            <input type="text" id="username-input" placeholder="Enter your Name..." style="width: 80%; margin-bottom: 15px;">
+            <br>
+            <button id="join-btn" onclick="joinLobby()">Join Lobby</button>
+            <div id="connection-status" style="margin-top:10px; font-size:12px; color:#666;">Ready</div>
+        </div>
+    </div>
+
+    <div id="sidebar">
+        <h3>Online <span id="count">0</span></h3>
+        <div id="user-list"></div>
+    </div>
+
+    <div id="main-chat">
+        <div id="chat-header">Select a user to start chatting</div>
+        <div id="messages"></div>
+        <div class="input-area">
+            <input type="text" id="message-input" placeholder="Type a message..." disabled>
+            <button id="send-btn" onclick="sendMessage()" disabled>Send</button>
+        </div>
+    </div>
+
+<script>
+    // 1. Better/Updated GunDB Relays
+    const gun = Gun([
+        'https://gun-manhattan.herokuapp.com/gun',
+        'https://gundb.mauriciopoppe.com/gun'
+    ]);
+    
+    const lobby = gun.get('p2p-chat-lobby-v3'); 
+    let peer, conn, myId, myName;
+    let activePeerId = null;
+
+    function joinLobby() {
+        myName = document.getElementById('username-input').value.trim();
+        if (!myName) return alert("Please enter a name");
+
+        document.getElementById('join-btn').disabled = true;
+        document.getElementById('connection-status').innerText = "Connecting to Peer network...";
+
+        // 2. Initialize PeerJS
+        peer = new Peer();
+
+        peer.on('open', (id) => {
+            myId = id;
+            document.getElementById('login-overlay').style.display = 'none';
+            
+            // Register in lobby
+            lobby.get(myId).put({ 
+                name: myName, 
+                lastSeen: Date.now() 
+            });
+            
+            // Heartbeat
+            setInterval(() => {
+                lobby.get(myId).get('lastSeen').put(Date.now());
+            }, 5000);
+
+            startDiscovery();
+        });
+
+        // 3. Handle Incoming Connections (When someone else clicks YOU)
+        peer.on('connection', (incomingConn) => {
+            // Logic to handle if we're already chatting? 
+            // For this simple version, we just accept the new one.
+            conn = incomingConn;
+            activePeerId = conn.peer;
+            
+            conn.on('open', () => {
+                const senderName = conn.metadata?.name || "Anonymous";
+                setupChatUI(senderName);
+                listenForData();
+                appendMessage(`--- Connected to ${senderName} ---`, 'system');
+            });
+        });
+
+        peer.on('error', (err) => {
+            console.error("PeerJS Error:", err);
+            alert("PeerJS Error: " + err.type);
+            location.reload();
+        });
+    }
+
+    function startDiscovery() {
+        const userListDiv = document.getElementById('user-list');
+        const countSpan = document.getElementById('count');
+
+        lobby.map().on((data, id) => {
+            if (!data || !data.name || id === myId) return;
+
+            // Remove if inactive for > 15 seconds
+            const isExpired = Date.now() - data.lastSeen > 15000;
+            let userEl = document.getElementById('user-' + id);
+
+            if (isExpired) {
+                if (userEl) userEl.remove();
+            } else {
+                if (!userEl) {
+                    userEl = document.createElement('div');
+                    userEl.id = 'user-' + id;
+                    userEl.className = 'user-item';
+                    userEl.onclick = () => connectToUser(id, data.name);
+                    userListDiv.appendChild(userEl);
+                }
+                userEl.innerHTML = `${data.name} <span class="status-tag">online</span>`;
+            }
+            countSpan.innerText = userListDiv.children.length;
+        });
+    }
+
+    // 4. Manual Connection (When you click a sidebar user)
+    function connectToUser(peerId, name) {
+        if (conn) conn.close();
+        
+        activePeerId = peerId;
+        // Pass name in metadata so they know who we are
+        conn = peer.connect(peerId, { metadata: { name: myName } });
+        
+        setupChatUI(name);
+        
+        conn.on('open', () => {
+            listenForData();
+            appendMessage(`--- Connected to ${name} ---`, 'system');
+        });
+
+        conn.on('error', (err) => {
+            appendMessage("Connection failed.", 'system');
+        });
+    }
+
+    function setupChatUI(name) {
+        document.getElementById('chat-header').innerText = "Chatting with: " + name;
+        document.getElementById('message-input').disabled = false;
+        document.getElementById('send-btn').disabled = false;
+        document.getElementById('messages').innerHTML = ''; 
+        
+        document.querySelectorAll('.user-item').forEach(el => el.classList.remove('active'));
+        const activeEl = document.getElementById('user-' + activePeerId);
+        if(activeEl) activeEl.classList.add('active');
+    }
+
+    function listenForData() {
+        conn.on('data', (data) => {
+            appendMessage(data, 'received');
+        });
+        
+        conn.on('close', () => {
+            appendMessage("--- User disconnected ---", 'system');
+            document.getElementById('message-input').disabled = true;
+            document.getElementById('send-btn').disabled = true;
+        });
+    }
+
+    function sendMessage() {
+        const input = document.getElementById('message-input');
+        const msg = input.value.trim();
+        if (msg && conn && conn.open) {
+            conn.send(msg);
+            appendMessage(msg, 'sent');
+            input.value = '';
+        }
+    }
+
+    function appendMessage(text, type) {
+        const msgDiv = document.createElement('div');
+        msgDiv.classList.add('msg', type);
+        msgDiv.innerText = text;
+        const container = document.getElementById('messages');
+        container.appendChild(msgDiv);
+        container.scrollTop = container.scrollHeight;
+    }
+
+    document.getElementById('message-input').addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') sendMessage();
+    });
+
+    // Cleanup
+    window.addEventListener('beforeunload', () => {
+        if(myId) lobby.get(myId).put(null);
+    });
+</script>
+</body>
+</html>
